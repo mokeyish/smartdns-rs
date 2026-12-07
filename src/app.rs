@@ -385,6 +385,10 @@ async fn process(
                                             lookup.deref(),
                                             start.elapsed()
                                         );
+                                        // `into_message` below replaces the whole header, so carry the
+                                        // answer's own rcode over; otherwise an upstream SERVFAIL or
+                                        // NXDOMAIN reaches the client as an empty NOERROR (NODATA).
+                                        response_header.set_response_code(lookup.response_code());
                                         lookup
                                     }
                                     Err(e) => {
@@ -552,4 +556,63 @@ fn build_middleware(
     };
 
     Arc::new(middleware_handler)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dns::{DnsContext, DnsError, DnsRequest, DnsResponse, SerialMessage};
+    use crate::dns_conf::RuntimeConfig;
+    use crate::dns_mw::DnsMockMiddleware;
+    use crate::libdns::proto::op::{Query, ResponseCode};
+    use crate::libdns::proto::rr::{Name, Record, RecordType};
+    use crate::middleware::{Middleware, Next};
+    use std::str::FromStr;
+
+    /// Answers every query the way an upstream that failed would.
+    struct Answer(ResponseCode);
+
+    #[async_trait::async_trait]
+    impl Middleware<DnsContext, DnsRequest, DnsResponse, DnsError> for Answer {
+        async fn handle(
+            &self,
+            _ctx: &mut DnsContext,
+            req: &DnsRequest,
+            _next: Next<'_, DnsContext, DnsRequest, DnsResponse, DnsError>,
+        ) -> Result<DnsResponse, DnsError> {
+            let mut res = DnsResponse::new_with_max_ttl(
+                req.query().original().to_owned(),
+                Vec::<Record>::new(),
+            );
+            res.set_response_code(self.0);
+            Ok(res)
+        }
+    }
+
+    async fn rcode_seen_by_client(upstream: ResponseCode) -> ResponseCode {
+        let cfg = RuntimeConfig::builder().build().unwrap();
+        let handler = Arc::new(DnsMockMiddleware::mock(Answer(upstream)).build(cfg));
+        let query = Query::query(Name::from_str("example.com.").unwrap(), RecordType::A);
+
+        match process(handler, query.into(), ServerOpts::default()).await {
+            SerialMessage::Raw(message, ..) => message.response_code(),
+            SerialMessage::Bytes(..) => unreachable!("process answers with a raw message"),
+        }
+    }
+
+    #[tokio::test]
+    async fn an_upstream_rcode_reaches_the_client() {
+        assert_eq!(
+            rcode_seen_by_client(ResponseCode::ServFail).await,
+            ResponseCode::ServFail
+        );
+        assert_eq!(
+            rcode_seen_by_client(ResponseCode::NXDomain).await,
+            ResponseCode::NXDomain
+        );
+        assert_eq!(
+            rcode_seen_by_client(ResponseCode::NoError).await,
+            ResponseCode::NoError
+        );
+    }
 }
