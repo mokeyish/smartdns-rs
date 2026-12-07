@@ -421,28 +421,7 @@ async fn lookup_ip(
             }
         }
         FastestResponse => {
-            let mut last_error = None;
-            loop {
-                let (res, _idx, rest) = select_all(query_tasks).await;
-                if let Ok(response) = &res
-                    && response.response_code() == ResponseCode::NoError
-                {
-                    return res;
-                }
-
-                if rest.is_empty() {
-                    return res;
-                }
-
-                if let Err(err) = res {
-                    if matches!(last_error, Some(e) if e == err) {
-                        return Err(err);
-                    } else {
-                        last_error = Some(err);
-                    }
-                }
-                query_tasks = rest;
-            }
+            return fastest_response(query_tasks, options.record_type, NEGATIVE_ANSWER_GRACE).await;
         }
     };
 
@@ -466,6 +445,101 @@ async fn lookup_ip(
             Some(err) => Err(err),
             None => unreachable!(),
         },
+    }
+}
+
+/// How long a well-formed negative answer (NOERROR or NXDOMAIN with an SOA)
+/// waits for a slower upstream to come back with addresses before it is
+/// returned.
+const NEGATIVE_ANSWER_GRACE: Duration = Duration::from_millis(400);
+
+/// How useful an upstream result is, from worst to best.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum AnswerRank {
+    /// The lookup failed (timeout, no connection, filtered to nothing).
+    Error,
+    /// A response that is neither a positive nor a well-formed negative:
+    /// SERVFAIL, REFUSED, or an empty answer without an SOA.
+    Unusable,
+    /// NXDOMAIN or NODATA with an SOA in the authority section.
+    Negative,
+    /// At least one record of the queried type.
+    Positive,
+}
+
+fn rank_answer(res: &Result<DnsResponse, LookupError>, record_type: RecordType) -> AnswerRank {
+    match res {
+        Ok(res) if res.answers().iter().any(|r| r.record_type() == record_type) => {
+            AnswerRank::Positive
+        }
+        Ok(res)
+            if matches!(
+                res.response_code(),
+                ResponseCode::NoError | ResponseCode::NXDomain
+            ) && res
+                .authorities()
+                .iter()
+                .any(|r| r.record_type() == RecordType::SOA) =>
+        {
+            AnswerRank::Negative
+        }
+        Ok(_) => AnswerRank::Unusable,
+        Err(err) if err.is_soa() => AnswerRank::Negative,
+        Err(_) => AnswerRank::Error,
+    }
+}
+
+/// `response-mode fastest-response`: the first upstream answer that carries
+/// addresses wins.
+///
+/// Anything else does not end the race on its own. A fast empty NOERROR, a
+/// SERVFAIL or a transport error from one upstream must not hide the addresses
+/// a slower upstream is about to return. A well-formed negative answer only
+/// starts a `grace` timer; if no addresses arrive before it expires (or every
+/// upstream has answered) the best result seen so far is returned, preferring
+/// a well-formed negative over an unusable response over an error.
+async fn fastest_response<F>(
+    mut tasks: Vec<F>,
+    record_type: RecordType,
+    grace: Duration,
+) -> Result<DnsResponse, LookupError>
+where
+    F: std::future::Future<Output = Result<DnsResponse, LookupError>> + Unpin,
+{
+    use futures_util::future::{Either, select, select_all};
+
+    let mut best: Option<(AnswerRank, Result<DnsResponse, LookupError>)> = None;
+    let mut deadline = None;
+
+    while !tasks.is_empty() {
+        let next = select_all(tasks);
+        let (res, rest) = match deadline.as_mut() {
+            None => {
+                let (res, _idx, rest) = next.await;
+                (res, rest)
+            }
+            Some(deadline) => match select(next, deadline).await {
+                Either::Left(((res, _idx, rest), _)) => (res, rest),
+                Either::Right(_) => break,
+            },
+        };
+        tasks = rest;
+
+        let rank = rank_answer(&res, record_type);
+        if rank == AnswerRank::Positive {
+            return res;
+        }
+        if rank == AnswerRank::Negative && deadline.is_none() {
+            deadline = Some(Box::pin(sleep(grace)));
+        }
+        if best.as_ref().is_none_or(|(best, _)| rank > *best) {
+            best = Some((rank, res));
+        }
+    }
+
+    match best {
+        Some((_, res)) => res,
+        None => Err(ProtoErrorKind::NoConnections.into()),
     }
 }
 
@@ -731,5 +805,160 @@ mod tests {
                 }
                 assert!(success);
             });
+    }
+
+    mod fastest_response {
+        use super::super::fastest_response;
+        use crate::dns::{DefaultSOA as _, DnsResponse};
+        use crate::dns_error::LookupError;
+        use crate::libdns::proto::ProtoErrorKind;
+        use crate::libdns::proto::op::{Query, ResponseCode};
+        use crate::libdns::proto::rr::{Name, RData, Record, RecordType, rdata::SOA};
+        use futures::{FutureExt, future::BoxFuture};
+        use std::{
+            net::IpAddr,
+            str::FromStr,
+            time::{Duration, Instant},
+        };
+
+        type Answer = Result<DnsResponse, LookupError>;
+
+        fn query() -> Query {
+            Query::query(Name::from_str("example.com.").unwrap(), RecordType::A)
+        }
+
+        fn positive() -> Answer {
+            let ip: IpAddr = "93.184.215.14".parse().unwrap();
+            Ok(DnsResponse::new_with_max_ttl(
+                query(),
+                vec![Record::from_rdata(query().name().clone(), 60, ip.into())],
+            ))
+        }
+
+        fn empty(code: ResponseCode, soa: bool) -> Answer {
+            let mut res = DnsResponse::new_with_max_ttl(query(), Vec::<Record>::new());
+            res.set_response_code(code);
+            if soa {
+                res.add_authority(Record::from_rdata(
+                    Name::from_str("example.com.").unwrap(),
+                    900,
+                    RData::SOA(SOA::default_soa()),
+                ));
+            }
+            Ok(res)
+        }
+
+        fn error() -> Answer {
+            Err(ProtoErrorKind::NoConnections.into())
+        }
+
+        fn after(ms: u64, answer: Answer) -> BoxFuture<'static, Answer> {
+            async move {
+                tokio::time::sleep(Duration::from_millis(ms)).await;
+                answer
+            }
+            .boxed()
+        }
+
+        fn has_address(res: &Answer) -> bool {
+            matches!(res, Ok(res) if res.answers().iter().any(|r| r.record_type() == RecordType::A))
+        }
+
+        const GRACE: Duration = Duration::from_millis(300);
+
+        #[tokio::test]
+        async fn a_fast_empty_noerror_does_not_hide_a_slower_answer() {
+            let res = fastest_response(
+                vec![
+                    after(0, empty(ResponseCode::NoError, false)),
+                    after(50, positive()),
+                ],
+                RecordType::A,
+                GRACE,
+            )
+            .await;
+            assert!(has_address(&res), "{res:?}");
+        }
+
+        #[tokio::test]
+        async fn equal_errors_do_not_end_the_race() {
+            let res = fastest_response(
+                vec![
+                    after(0, error()),
+                    after(1, error()),
+                    after(2, empty(ResponseCode::ServFail, false)),
+                    after(50, positive()),
+                ],
+                RecordType::A,
+                GRACE,
+            )
+            .await;
+            assert!(has_address(&res), "{res:?}");
+        }
+
+        #[tokio::test]
+        async fn a_negative_waits_for_an_answer_within_the_grace_period() {
+            let res = fastest_response(
+                vec![
+                    after(0, empty(ResponseCode::NoError, true)),
+                    after(50, positive()),
+                ],
+                RecordType::A,
+                GRACE,
+            )
+            .await;
+            assert!(has_address(&res), "{res:?}");
+        }
+
+        #[tokio::test]
+        async fn a_negative_is_returned_when_the_grace_period_expires() {
+            let start = Instant::now();
+            let res = fastest_response(
+                vec![
+                    after(0, empty(ResponseCode::NXDomain, true)),
+                    after(5_000, positive()),
+                ],
+                RecordType::A,
+                Duration::from_millis(50),
+            )
+            .await;
+            assert!(start.elapsed() < Duration::from_millis(2_000));
+            let res = res.unwrap();
+            assert_eq!(res.response_code(), ResponseCode::NXDomain);
+            assert_eq!(res.authorities().len(), 1);
+        }
+
+        #[tokio::test]
+        async fn the_best_negative_wins_when_nobody_has_addresses() {
+            let res = fastest_response(
+                vec![
+                    after(0, empty(ResponseCode::ServFail, false)),
+                    after(5, error()),
+                    after(10, empty(ResponseCode::NoError, true)),
+                    after(15, empty(ResponseCode::NoError, false)),
+                ],
+                RecordType::A,
+                GRACE,
+            )
+            .await
+            .unwrap();
+            assert_eq!(res.response_code(), ResponseCode::NoError);
+            assert_eq!(
+                res.authorities().len(),
+                1,
+                "the SOA-carrying NODATA should win"
+            );
+        }
+
+        #[tokio::test]
+        async fn errors_only_return_an_error() {
+            let res = fastest_response(
+                vec![after(0, error()), after(5, error())],
+                RecordType::A,
+                GRACE,
+            )
+            .await;
+            assert!(res.is_err());
+        }
     }
 }
