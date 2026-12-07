@@ -593,53 +593,79 @@ async fn per_nameserver_lookup_ip(
         !ignore_ip.contains(ip)
     };
 
-    match res {
-        Ok(mut lookup) => {
-            let query = lookup.query().clone();
+    res.and_then(|lookup| filter_ip_answers(lookup, options.record_type, ip_filter, ip_alias))
+}
 
-            let answers = lookup.take_answers();
-            let answers = {
-                let mut new_ans = Vec::new();
-                let mut alias_set = Vec::new(); // dedup
-                for record in answers {
-                    let Some(ip) = record.data().ip_addr().filter(ip_filter) else {
-                        continue;
-                    };
-                    match ip_alias.get(&ip) {
-                        None => new_ans.push(record),
-                        Some(ip) if !alias_set.contains(&ip.as_ptr()) => {
-                            alias_set.push(ip.as_ptr());
-                            new_ans.extend(ip.iter().filter_map(|&ip| {
-                                let mut record = record.clone();
-                                record.set_data(ip.into());
-                                match (options.record_type, ip) {
-                                    (RecordType::A, IpAddr::V4(_))
-                                    | (RecordType::AAAA, IpAddr::V6(_)) => Some(record),
-                                    _ => {
-                                        lookup.add_additional(record);
-                                        None
-                                    }
-                                }
-                            }));
-                        }
-                        Some(_) => continue,
-                    }
-                }
-                new_ans
-            };
-
-            if answers.is_empty() {
-                let no_records = AuthorityData::new(Box::new(query), None, true, true, None);
-                return Err(ProtoErrorKind::NoRecordsFound(no_records.into()).into());
-            }
-
-            *lookup.answers_mut() = answers;
-            lookup.set_valid_until_max();
-
-            Ok(lookup)
-        }
-        Err(err) => Err(err),
+/// Applies `ignore-ip`, `blacklist-ip`, `whitelist-ip` and `ip-alias` to the
+/// address records of an upstream answer.
+///
+/// Only A/AAAA records are filtered or aliased. Every other answer record (the
+/// CNAME chain in particular) is kept, because an address record owned by a
+/// CNAME target is meaningless to a client without the CNAME that links it to
+/// the queried name. An answer that carries no address records at all
+/// (NODATA, NXDOMAIN, a CNAME chain ending in NODATA) is returned untouched so
+/// its rcode and SOA survive.
+fn filter_ip_answers(
+    mut lookup: DnsResponse,
+    record_type: RecordType,
+    ip_filter: impl Fn(&IpAddr) -> bool,
+    ip_alias: &IpMap<Arc<[IpAddr]>>,
+) -> Result<DnsResponse, LookupError> {
+    if lookup
+        .answers()
+        .iter()
+        .all(|r| r.data().ip_addr().is_none())
+    {
+        return Ok(lookup);
     }
+
+    let query = lookup.query().clone();
+
+    let answers = lookup.take_answers();
+    let answers = {
+        let mut new_ans = Vec::new();
+        let mut alias_set = Vec::new(); // dedup
+        for record in answers {
+            let Some(ip) = record.data().ip_addr() else {
+                new_ans.push(record);
+                continue;
+            };
+            if !ip_filter(&ip) {
+                continue;
+            }
+            match ip_alias.get(&ip) {
+                None => new_ans.push(record),
+                Some(ip) if !alias_set.contains(&ip.as_ptr()) => {
+                    alias_set.push(ip.as_ptr());
+                    new_ans.extend(ip.iter().filter_map(|&ip| {
+                        let mut record = record.clone();
+                        record.set_data(ip.into());
+                        match (record_type, ip) {
+                            (RecordType::A, IpAddr::V4(_)) | (RecordType::AAAA, IpAddr::V6(_)) => {
+                                Some(record)
+                            }
+                            _ => {
+                                lookup.add_additional(record);
+                                None
+                            }
+                        }
+                    }));
+                }
+                Some(_) => continue,
+            }
+        }
+        new_ans
+    };
+
+    if !answers.iter().any(|r| r.record_type() == record_type) {
+        let no_records = AuthorityData::new(Box::new(query), None, true, true, None);
+        return Err(ProtoErrorKind::NoRecordsFound(no_records.into()).into());
+    }
+
+    *lookup.answers_mut() = answers;
+    lookup.set_valid_until_max();
+
+    Ok(lookup)
 }
 
 #[cfg(test)]
@@ -731,5 +757,140 @@ mod tests {
                 }
                 assert!(success);
             });
+    }
+
+    mod filter_ip_answers {
+        use super::super::filter_ip_answers;
+        use crate::dns::{DefaultSOA as _, DnsResponse};
+        use crate::infra::ipset::IpMap;
+        use crate::libdns::proto::op::{Query, ResponseCode};
+        use crate::libdns::proto::rr::{
+            Name, RData, Record, RecordType,
+            rdata::{CNAME, SOA},
+        };
+        use std::{net::IpAddr, str::FromStr, sync::Arc};
+
+        fn name(s: &str) -> Name {
+            Name::from_str(s).unwrap()
+        }
+
+        fn ip(s: &str) -> IpAddr {
+            s.parse().unwrap()
+        }
+
+        /// `pbs.twimg.com. A` as a recursive resolver answers it:
+        /// a CNAME to a Fastly name, and the A record owned by that target.
+        fn cname_chain() -> DnsResponse {
+            let query = Query::query(name("pbs.twimg.com."), RecordType::A);
+            let target = name("dualstack.twimg.twitter.map.fastly.net.");
+            DnsResponse::new_with_max_ttl(
+                query,
+                vec![
+                    Record::from_rdata(
+                        name("pbs.twimg.com."),
+                        300,
+                        RData::CNAME(CNAME(target.clone())),
+                    ),
+                    Record::from_rdata(target, 60, ip("151.101.140.159").into()),
+                ],
+            )
+        }
+
+        fn alias(from: &str, to: &[&str]) -> IpMap<Arc<[IpAddr]>> {
+            IpMap::from_iter([(
+                ip(from),
+                to.iter().map(|s| ip(s)).collect::<Arc<[IpAddr]>>(),
+            )])
+        }
+
+        fn summary(res: &DnsResponse) -> Vec<(String, RecordType, Option<IpAddr>)> {
+            res.answers()
+                .iter()
+                .map(|r| (r.name().to_string(), r.record_type(), r.data().ip_addr()))
+                .collect()
+        }
+
+        #[test]
+        fn alias_keeps_the_cname_chain() {
+            let res = filter_ip_answers(
+                cname_chain(),
+                RecordType::A,
+                |_| true,
+                &alias("151.101.140.159", &["151.101.1.140", "151.101.65.140"]),
+            )
+            .unwrap();
+
+            let target = "dualstack.twimg.twitter.map.fastly.net.".to_string();
+            assert_eq!(
+                summary(&res),
+                vec![
+                    ("pbs.twimg.com.".to_string(), RecordType::CNAME, None),
+                    (target.clone(), RecordType::A, Some(ip("151.101.1.140"))),
+                    (target, RecordType::A, Some(ip("151.101.65.140"))),
+                ]
+            );
+        }
+
+        #[test]
+        fn ignore_keeps_the_cname_chain() {
+            let mut res = cname_chain();
+            let target = name("dualstack.twimg.twitter.map.fastly.net.");
+            res.add_answer(Record::from_rdata(target, 60, ip("151.101.12.159").into()));
+
+            let res = filter_ip_answers(
+                res,
+                RecordType::A,
+                |ip| *ip != "151.101.140.159".parse::<IpAddr>().unwrap(),
+                &IpMap::default(),
+            )
+            .unwrap();
+
+            assert_eq!(
+                summary(&res),
+                vec![
+                    ("pbs.twimg.com.".to_string(), RecordType::CNAME, None),
+                    (
+                        "dualstack.twimg.twitter.map.fastly.net.".to_string(),
+                        RecordType::A,
+                        Some(ip("151.101.12.159"))
+                    ),
+                ]
+            );
+        }
+
+        #[test]
+        fn every_address_ignored_is_not_a_cname_only_answer() {
+            let res = filter_ip_answers(cname_chain(), RecordType::A, |_| false, &IpMap::default());
+
+            assert!(
+                res.is_err(),
+                "a CNAME without addresses must not pass as an answer"
+            );
+        }
+
+        #[test]
+        fn an_answer_without_addresses_is_untouched() {
+            // NODATA: the name exists, the type does not. Its SOA must survive.
+            let query = Query::query(name("static.docs.rs."), RecordType::A);
+            let mut nodata = DnsResponse::new_with_max_ttl(query, Vec::<Record>::new());
+            nodata.add_authority(Record::from_rdata(
+                name("docs.rs."),
+                900,
+                RData::SOA(SOA::default_soa()),
+            ));
+            nodata.set_response_code(ResponseCode::NoError);
+
+            let res = filter_ip_answers(
+                nodata,
+                RecordType::A,
+                |_| false,
+                &alias("151.101.140.159", &["151.101.1.140"]),
+            )
+            .unwrap();
+
+            assert!(res.answers().is_empty());
+            assert_eq!(res.authorities().len(), 1);
+            assert_eq!(res.authorities()[0].record_type(), RecordType::SOA);
+        }
     }
 }
